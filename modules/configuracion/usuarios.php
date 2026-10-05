@@ -6,23 +6,6 @@ if (!es_admin()) { header('Location: ' . url('index.php')); exit; }
 $db  = db();
 $eid = empresa_id();
 
-// ── Actualizar timeout de sesión (PRG) ────────────────────────
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['session_timeout_min'])) {
-    $timeout = max(1, min(480, (int)$_POST['session_timeout_min']));
-    $db->prepare("UPDATE empresas SET session_timeout_min = ? WHERE id = ?")
-       ->execute([$timeout, $eid]);
-    $_SESSION['session_timeout_min'] = $timeout;
-    header('Location: ' . url('modules/configuracion/usuarios.php') . '?ok=1');
-    exit;
-}
-
-// ── Cargar timeout actual ─────────────────────────────────────
-$timeout_actual = (int)($db->prepare("SELECT session_timeout_min FROM empresas WHERE id = ?")
-    ->execute([$eid]) ? $db->query("SELECT session_timeout_min FROM empresas WHERE id = $eid")->fetchColumn() : 30);
-$tq = $db->prepare("SELECT session_timeout_min FROM empresas WHERE id = ?");
-$tq->execute([$eid]);
-$timeout_actual = (int)($tq->fetchColumn() ?: 30);
-
 // ── Lista de usuarios ─────────────────────────────────────────
 $uq = $db->prepare("SELECT id, nombre, usuario, rol, activo, debe_cambiar_clave
                     FROM usuarios WHERE empresa_id = ? ORDER BY nombre");
@@ -59,23 +42,6 @@ $nav_modulo = 'config';
         <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
     </div>
     <?php endif; ?>
-
-    <!-- ── Timeout de sesión ──────────────────────────────── -->
-    <div class="card mb-4">
-        <div class="card-body py-3">
-            <form method="POST" class="d-flex align-items-center gap-3 flex-wrap">
-                <i class="bi bi-clock text-secondary"></i>
-                <span class="fw-semibold small">Cerrar sesión por inactividad después de</span>
-                <div class="input-group" style="width:130px">
-                    <input type="number" name="session_timeout_min" class="form-control form-control-sm"
-                           min="1" max="480" value="<?= $timeout_actual ?>">
-                    <span class="input-group-text">min</span>
-                </div>
-                <button type="submit" class="btn btn-outline-secondary btn-sm">Guardar</button>
-                <span class="text-muted small">(aplica a todos los usuarios)</span>
-            </form>
-        </div>
-    </div>
 
     <!-- ── Tabla de usuarios ──────────────────────────────── -->
     <div class="card">

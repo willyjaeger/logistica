@@ -4,3 +4,4 @@ config/db.php
 # Comprobantes subidos (se generan en el servidor)
 uploads/*
 !uploads/.htaccess
+config/sessions/

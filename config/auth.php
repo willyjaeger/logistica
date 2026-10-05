@@ -6,11 +6,13 @@
 
 require_once __DIR__ . '/db.php';
 
+require_once __DIR__ . '/session.php';
+
 if (session_status() === PHP_SESSION_NONE) {
     session_start();
 }
 
-// Redirige al login si no hay sesión activa; controla timeout y cambio de clave obligatorio
+// Redirige al login si no hay sesión activa; controla cambio de clave obligatorio
 function require_login(): void
 {
     if (empty($_SESSION['usuario_id']) || empty($_SESSION['empresa_id'])) {
@@ -18,15 +20,6 @@ function require_login(): void
         header('Location: ' . BASE_URL . '/login.php');
         exit;
     }
-
-    // Timeout de inactividad
-    $timeout_seg = max(60, (int)($_SESSION['session_timeout_min'] ?? 30)) * 60;
-    if (isset($_SESSION['ultimo_acceso']) && (time() - $_SESSION['ultimo_acceso']) > $timeout_seg) {
-        session_destroy();
-        header('Location: ' . BASE_URL . '/login.php?timeout=1');
-        exit;
-    }
-    $_SESSION['ultimo_acceso'] = time();
 
     // Auto-transición diaria: en_camino/armando → completada/entregado (una vez por día por sesión)
     // Una entrega "armando" cuya fecha ya pasó también se da por cerrada: en la práctica
