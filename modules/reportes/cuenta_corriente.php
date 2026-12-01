@@ -36,6 +36,34 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['accion'] ?? '') === 'combu
     exit;
 }
 
+// ── Guardar base de ajuste por gasoil (PRG) ──────────────────
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['accion'] ?? '') === 'ajuste_base') {
+    $pid_aj = (int)($_POST['proveedor_id'] ?? 0);
+    $num = fn($k) => max(0.0, (float)str_replace(',', '.', $_POST[$k] ?? '0'));
+    if ($pid_aj > 0 && $num('gasoil_base') > 0) {
+        try {
+            $db->prepare("
+                INSERT INTO cc_ajuste_base (empresa_id, proveedor_id, gasoil_base, flete_base, pos_base, incidencia, desde_anio, desde_mes)
+                VALUES (?,?,?,?,?,?,?,?)
+                ON DUPLICATE KEY UPDATE gasoil_base=VALUES(gasoil_base), flete_base=VALUES(flete_base),
+                    pos_base=VALUES(pos_base), incidencia=VALUES(incidencia),
+                    desde_anio=VALUES(desde_anio), desde_mes=VALUES(desde_mes)
+            ")->execute([
+                $eid, $pid_aj, $num('gasoil_base'), $num('flete_base'), $num('pos_base'),
+                min(100.0, $num('incidencia')),
+                max(2020, (int)($_POST['desde_anio'] ?? date('Y'))),
+                max(1, min(12, (int)($_POST['desde_mes'] ?? date('n')))),
+            ]);
+        } catch (Exception $e) {
+            // Tabla inexistente (migración no aplicada): se ignora
+        }
+    }
+    $volver = [];
+    parse_str((string)($_POST['volver'] ?? ''), $volver);
+    header('Location: ' . url('modules/reportes/cuenta_corriente.php') . '?' . http_build_query($volver) . '#combustible');
+    exit;
+}
+
 // ── Guardar camiones + saldo inicial (PRG) ───────────────────
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $pid_post = (int)($_POST['proveedor_id'] ?? 0);
@@ -203,6 +231,26 @@ try {
     $comb_disponible = false;
 }
 $comb_mes = $combustible[$mes] ?? null;
+
+// ── Base de ajuste por gasoil (por proveedor) ─────────────────
+$ajuste_base       = null;
+$ajuste_disponible = true;
+if ($proveedor_id > 0) {
+    try {
+        $aq = $db->prepare("SELECT * FROM cc_ajuste_base WHERE empresa_id=? AND proveedor_id=?");
+        $aq->execute([$eid, $proveedor_id]);
+        $ajuste_base = $aq->fetch() ?: null;
+    } catch (Exception $e) {
+        $ajuste_disponible = false;
+    }
+}
+// Precio sugerido = base × (1 + incidencia × (gasoil / gasoil_base − 1))
+function precioAjustado(float $base, float $gasoil, array $aj): float {
+    $gb = (float)$aj['gasoil_base'];
+    if ($gb <= 0 || $base <= 0) return 0.0;
+    $inc = (float)$aj['incidencia'] / 100;
+    return $base * (1 + $inc * ($gasoil / $gb - 1));
+}
 
 // ── Cálculo principal ─────────────────────────────────────────
 $saldo_ini      = 0.0;
@@ -1559,6 +1607,23 @@ $nav_modulo = 'reportes';
                             </td>
                             <?php endfor; ?>
                         </tr>
+                        <?php if ($ajuste_base):
+                            $aj_desde = (int)$ajuste_base['desde_anio'] * 100 + (int)$ajuste_base['desde_mes'];
+                            foreach ([['flete_base', 'Flete sugerido', '#c45200', 0], ['pos_base', 'Posición sugerida', '#5a29a3', 2]] as [$campo, $label, $color, $dec]):
+                                if ((float)$ajuste_base[$campo] <= 0) continue;
+                        ?>
+                        <tr>
+                            <td class="text-start small fw-semibold" style="color:<?= $color ?>"><?= $label ?></td>
+                            <?php for ($i = 1; $i <= 12; $i++):
+                                $g   = $combustible[$i] ?? null;
+                                $sug = ($g && $anio * 100 + $i >= $aj_desde) ? precioAjustado((float)$ajuste_base[$campo], $g, $ajuste_base) : null;
+                            ?>
+                            <td class="small fw-semibold <?= $i === $mes ? 'table-warning' : '' ?>" style="color:<?= $sug ? $color : '#adb5bd' ?>">
+                                <?= $sug ? number_format($sug, $dec, ',', '.') : '—' ?>
+                            </td>
+                            <?php endfor; ?>
+                        </tr>
+                        <?php endforeach; endif; ?>
                     </tbody>
                 </table>
                 </div>
@@ -1569,8 +1634,103 @@ $nav_modulo = 'reportes';
                     Variación acumulada respecto del primer mes cargado del año.
                     <?php endif; ?>
                     El valor es el mismo para todos los proveedores.
+                    Fuente: <a href="https://cecha.org.ar/site/index.php/esncuastas-y-consultas/" target="_blank" rel="noopener">CECHA</a>.
                 </div>
             </form>
+
+            <!-- ── Ajuste de tarifas por gasoil (por proveedor) ── -->
+            <hr>
+            <?php if ($proveedor_id <= 0): ?>
+            <div class="text-muted small">Elegí un proveedor para ver el flete y la posición ajustados por gasoil.</div>
+            <?php elseif (!$ajuste_disponible): ?>
+            <div class="alert alert-warning mb-2 small">
+                <i class="bi bi-exclamation-triangle me-1"></i>
+                Falta aplicar <code>migracion_cc_ajuste_base.sql</code> en la base de datos.
+            </div>
+            <?php else:
+                $ab = $ajuste_base ?? ['gasoil_base'=>'', 'flete_base'=>'', 'pos_base'=>'', 'incidencia'=>100,
+                                       'desde_anio'=>$anio, 'desde_mes'=>$mes];
+                $sug_flete = ($ajuste_base && $comb_mes) ? precioAjustado((float)$ajuste_base['flete_base'], $comb_mes, $ajuste_base) : 0;
+                $sug_pos   = ($ajuste_base && $comb_mes) ? precioAjustado((float)$ajuste_base['pos_base'],   $comb_mes, $ajuste_base) : 0;
+            ?>
+            <div class="fw-semibold mb-2">
+                <i class="bi bi-graph-up-arrow me-1 text-primary"></i>Ajuste de tarifas por gasoil — <?= h($prov_nombre) ?>
+            </div>
+            <form method="POST" action="<?= url('modules/reportes/cuenta_corriente.php') ?>" class="row g-2 align-items-end">
+                <input type="hidden" name="accion"       value="ajuste_base">
+                <input type="hidden" name="proveedor_id" value="<?= $proveedor_id ?>">
+                <input type="hidden" name="volver"       value="<?= h(http_build_query(array_diff_key($_GET, ['export'=>1,'copiar_gastos'=>1]))) ?>">
+                <div class="col-6 col-md-2">
+                    <label class="form-label small mb-1">Vigente desde</label>
+                    <div class="input-group input-group-sm">
+                        <select name="desde_mes" class="form-select form-select-sm">
+                            <?php for ($i = 1; $i <= 12; $i++): ?>
+                            <option value="<?= $i ?>" <?= $i === (int)$ab['desde_mes'] ? 'selected' : '' ?>><?= mb_substr($meses[$i], 0, 3) ?></option>
+                            <?php endfor; ?>
+                        </select>
+                        <input type="number" name="desde_anio" class="form-control form-control-sm" min="2020" style="max-width:80px"
+                               value="<?= (int)$ab['desde_anio'] ?>">
+                    </div>
+                </div>
+                <div class="col-6 col-md-2">
+                    <label class="form-label small mb-1">Gasoil base $/l</label>
+                    <input type="number" name="gasoil_base" step="0.01" min="0" required class="form-control form-control-sm text-end"
+                           value="<?= h($ab['gasoil_base']) ?>">
+                </div>
+                <div class="col-6 col-md-2">
+                    <label class="form-label small mb-1" style="color:#c45200">Flete base $</label>
+                    <input type="number" name="flete_base" step="0.01" min="0" class="form-control form-control-sm text-end"
+                           value="<?= h($ab['flete_base']) ?>">
+                </div>
+                <div class="col-6 col-md-2">
+                    <label class="form-label small mb-1" style="color:#5a29a3">Posición base $</label>
+                    <input type="number" name="pos_base" step="0.01" min="0" class="form-control form-control-sm text-end"
+                           value="<?= h($ab['pos_base']) ?>">
+                </div>
+                <div class="col-6 col-md-2">
+                    <label class="form-label small mb-1" title="Qué parte de la tarifa sigue al gasoil. 100% = ajuste proporcional completo">
+                        Incidencia gasoil %
+                    </label>
+                    <input type="number" name="incidencia" step="0.01" min="0" max="100" class="form-control form-control-sm text-end"
+                           value="<?= h($ab['incidencia']) ?>">
+                </div>
+                <div class="col-auto">
+                    <button type="submit" class="btn btn-outline-primary btn-sm">
+                        <i class="bi bi-floppy me-1"></i>Guardar base
+                    </button>
+                </div>
+            </form>
+
+            <?php if ($ajuste_base): ?>
+            <div class="mt-3 p-2 rounded d-flex flex-wrap gap-3 align-items-center" style="background:#f0f4ff">
+                <?php if (!$comb_mes): ?>
+                <span class="small text-muted">
+                    Cargá el gasoil de <?= $meses[$mes] ?> <?= $anio ?> en la tabla de arriba para calcular los precios del mes.
+                </span>
+                <?php else:
+                    $var_gas = ($comb_mes / (float)$ajuste_base['gasoil_base'] - 1) * 100;
+                ?>
+                <span class="small">
+                    <?= $meses[$mes] ?> <?= $anio ?>: gasoil <strong>$<?= number_format($comb_mes, 2, ',', '.') ?></strong>
+                    vs base $<?= number_format((float)$ajuste_base['gasoil_base'], 2, ',', '.') ?>
+                    (<strong class="<?= $var_gas > 0 ? 'text-danger' : 'text-success' ?>"><?= ($var_gas > 0 ? '+' : '') . number_format($var_gas, 2, ',', '.') ?>%</strong>)
+                </span>
+                <?php if ($sug_flete > 0): ?>
+                <span class="small">Flete: $<?= number_format((float)$ajuste_base['flete_base'], 0, ',', '.') ?> →
+                    <strong style="color:#c45200">$<?= number_format($sug_flete, 0, ',', '.') ?></strong></span>
+                <?php endif; ?>
+                <?php if ($sug_pos > 0): ?>
+                <span class="small">Posición: $<?= number_format((float)$ajuste_base['pos_base'], 2, ',', '.') ?> →
+                    <strong style="color:#5a29a3">$<?= number_format($sug_pos, 2, ',', '.') ?></strong></span>
+                <?php endif; ?>
+                <button type="button" class="btn btn-primary btn-sm ms-auto" id="btn-usar-sugeridos"
+                        data-flete="<?= round($sug_flete) ?>" data-pos="<?= round($sug_pos, 2) ?>">
+                    <i class="bi bi-check2-circle me-1"></i>Usar estos precios en <?= $meses[$mes] ?>
+                </button>
+                <?php endif; ?>
+            </div>
+            <?php endif; ?>
+            <?php endif; // ajuste ?>
         <?php endif; ?>
         </div>
     </div>
@@ -1642,6 +1802,19 @@ document.querySelectorAll('.btn-del-gasto').forEach(btn =>
 document.querySelectorAll('.gasto-imp').forEach(inp =>
     inp.addEventListener('input', recalcGastos)
 );
+
+// ── Usar precios ajustados por gasoil ───────────────────────
+document.getElementById('btn-usar-sugeridos')?.addEventListener('click', function() {
+    const f = document.querySelector('form[method=GET]');
+    const flete = parseFloat(this.dataset.flete) || 0;
+    const pos   = parseFloat(this.dataset.pos)   || 0;
+    if (pos > 0)   f.querySelector('input[name=precio_pos]').value = pos;
+    if (flete > 0) {
+        f.querySelector('input[name=precio_viaje]').value = flete;
+        f.querySelector('select[name=precio_modo]').value = 'camion';
+    }
+    f.submit(); // "Ver" guarda los precios del mes
+});
 
 // ── Auto-cargar precios al cambiar el proveedor ─────────────
 (function() {
