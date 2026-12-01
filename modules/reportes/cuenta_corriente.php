@@ -6,6 +6,36 @@ if (!es_admin()) { header('Location: ' . url('index.php')); exit; }
 $db  = db();
 $eid = empresa_id();
 
+// ── Guardar valor del combustible mes a mes (PRG) ────────────
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['accion'] ?? '') === 'combustible') {
+    $anio_comb = max(2020, (int)($_POST['anio_comb'] ?? date('Y')));
+    try {
+        foreach (($_POST['comb'] ?? []) as $m => $val) {
+            $m = (int)$m;
+            if ($m < 1 || $m > 12) continue;
+            $val = trim((string)$val);
+            if ($val === '') {
+                $db->prepare("DELETE FROM cc_combustible WHERE empresa_id=? AND anio=? AND mes=?")
+                   ->execute([$eid, $anio_comb, $m]);
+                continue;
+            }
+            $precio = max(0.0, (float)str_replace(',', '.', $val));
+            $db->prepare("
+                INSERT INTO cc_combustible (empresa_id, anio, mes, precio_litro)
+                VALUES (?,?,?,?)
+                ON DUPLICATE KEY UPDATE precio_litro = VALUES(precio_litro)
+            ")->execute([$eid, $anio_comb, $m, $precio]);
+        }
+    } catch (Exception $e) {
+        // Tabla inexistente (migración no aplicada): se ignora
+    }
+    $volver = [];
+    parse_str((string)($_POST['volver'] ?? ''), $volver);
+    $volver['anio'] = $anio_comb;
+    header('Location: ' . url('modules/reportes/cuenta_corriente.php') . '?' . http_build_query($volver) . '#combustible');
+    exit;
+}
+
 // ── Guardar camiones + saldo inicial (PRG) ───────────────────
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $pid_post = (int)($_POST['proveedor_id'] ?? 0);
@@ -156,6 +186,23 @@ $prov_nombre = '';
 foreach ($proveedores as $p) {
     if ((int)$p['id'] === $proveedor_id) { $prov_nombre = $p['nombre']; break; }
 }
+
+// ── Combustible mes a mes (año seleccionado + dic. del año anterior) ──
+$combustible     = [];   // [mes => precio_litro] del año $anio
+$comb_dic_ant    = null; // diciembre del año anterior, para la variación de enero
+$comb_disponible = true;
+try {
+    $cq = $db->prepare("SELECT anio, mes, precio_litro FROM cc_combustible
+                        WHERE empresa_id=? AND ((anio=? ) OR (anio=? AND mes=12))");
+    $cq->execute([$eid, $anio, $anio - 1]);
+    foreach ($cq->fetchAll() as $row) {
+        if ((int)$row['anio'] === $anio) $combustible[(int)$row['mes']] = (float)$row['precio_litro'];
+        else                              $comb_dic_ant = (float)$row['precio_litro'];
+    }
+} catch (Exception $e) {
+    $comb_disponible = false;
+}
+$comb_mes = $combustible[$mes] ?? null;
 
 // ── Cálculo principal ─────────────────────────────────────────
 $saldo_ini      = 0.0;
@@ -460,6 +507,7 @@ if ($datos && isset($_GET['export']) && $_GET['export'] === 'excel') {
     echo '<tr><td colspan="10">Cuenta Corriente — ' . $meses[$mes] . ' ' . $anio . '</td></tr>';
     if ($con_pos)   echo '<tr><td colspan="10">Almacenaje: $' . number_format($precio_pos,2,',','.') . ' / pos·día</td></tr>';
     if ($con_viaje) echo '<tr><td colspan="10">Distribución: $' . number_format($precio_viaje,2,',','.') . ' / ' . ($modo_camion ? 'camión' : 'pallet') . '</td></tr>';
+    if ($comb_mes)  echo '<tr><td colspan="10">Gasoil: $' . number_format($comb_mes,2,',','.') . ' / litro</td></tr>';
     echo '<tr><td colspan="10"></td></tr>';
     // Cabecera de tabla
     echo '<tr>';
@@ -788,6 +836,9 @@ $nav_modulo = 'reportes';
                     <?php endif; ?>
                     <?php if ($con_viaje): ?>
                     <div style="font-size:8pt; color:#555;">Distribución: $<?= number_format($precio_viaje,2,',','.') ?>/<?= $modo_camion ? 'camión' : 'pallet' ?></div>
+                    <?php endif; ?>
+                    <?php if ($comb_mes): ?>
+                    <div style="font-size:8pt; color:#555;">Gasoil: $<?= number_format($comb_mes,2,',','.') ?>/litro</div>
                     <?php endif; ?>
                     <div style="font-size:7.5pt; color:#888; margin-top:2pt;">Emitido <?= date('d/m/Y H:i') ?></div>
                 </td>
@@ -1431,6 +1482,98 @@ $nav_modulo = 'reportes';
 
     <?php endif; // remitos_periodo ?>
     <?php endif; // datos ?>
+
+    <!-- ── Combustible mes a mes ───────────────────────────── -->
+    <div class="card mt-3 no-print" id="combustible">
+        <div class="card-header bg-white d-flex justify-content-between align-items-center py-2">
+            <span class="fw-semibold">
+                <i class="bi bi-fuel-pump me-2 text-danger"></i>Valor del combustible (gasoil $/litro) — <?= $anio ?>
+            </span>
+            <?php if ($comb_disponible): ?>
+            <button type="submit" form="form-combustible" class="btn btn-warning btn-sm">
+                <i class="bi bi-floppy me-1"></i>Guardar combustible
+            </button>
+            <?php endif; ?>
+        </div>
+        <div class="card-body pb-2">
+        <?php if (!$comb_disponible): ?>
+            <div class="alert alert-warning mb-2 small">
+                <i class="bi bi-exclamation-triangle me-1"></i>
+                Falta aplicar <code>migracion_cc_combustible.sql</code> en la base de datos.
+            </div>
+        <?php else:
+            // Variación mensual y acumulada (desde el primer mes cargado del año)
+            $comb_base = null;
+            ksort($combustible);
+            foreach ($combustible as $v) { if ($v > 0) { $comb_base = $v; break; } }
+        ?>
+            <form method="POST" id="form-combustible" action="<?= url('modules/reportes/cuenta_corriente.php') ?>">
+                <input type="hidden" name="accion"    value="combustible">
+                <input type="hidden" name="anio_comb" value="<?= $anio ?>">
+                <input type="hidden" name="volver"    value="<?= h(http_build_query(array_diff_key($_GET, ['export'=>1,'copiar_gastos'=>1]))) ?>">
+                <div class="table-responsive">
+                <table class="table table-sm align-middle mb-1 text-center" style="min-width:1000px">
+                    <thead>
+                        <tr>
+                            <th class="text-start" style="width:110px"></th>
+                            <?php for ($i = 1; $i <= 12; $i++): ?>
+                            <th class="small <?= $i === $mes ? 'table-warning' : '' ?>"><?= mb_substr($meses[$i], 0, 3) ?></th>
+                            <?php endfor; ?>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <tr>
+                            <td class="text-start small fw-semibold">$ / litro</td>
+                            <?php for ($i = 1; $i <= 12; $i++): ?>
+                            <td class="<?= $i === $mes ? 'table-warning' : '' ?>">
+                                <input type="number" name="comb[<?= $i ?>]" step="0.01" min="0"
+                                       class="form-control form-control-sm text-end px-1"
+                                       value="<?= isset($combustible[$i]) ? number_format($combustible[$i], 2, '.', '') : '' ?>">
+                            </td>
+                            <?php endfor; ?>
+                        </tr>
+                        <tr>
+                            <td class="text-start small text-muted">Var. mensual</td>
+                            <?php
+                            $prev = $comb_dic_ant;
+                            for ($i = 1; $i <= 12; $i++):
+                                $act = $combustible[$i] ?? null;
+                                $var = ($act !== null && $prev) ? ($act / $prev - 1) * 100 : null;
+                            ?>
+                            <td class="small <?= $i === $mes ? 'table-warning' : '' ?> <?= $var === null ? 'text-muted' : ($var > 0 ? 'text-danger' : ($var < 0 ? 'text-success' : 'text-muted')) ?>">
+                                <?= $var === null ? '—' : ($var > 0 ? '+' : '') . number_format($var, 1, ',', '.') . '%' ?>
+                            </td>
+                            <?php
+                                if ($act !== null) $prev = $act;
+                            endfor; ?>
+                        </tr>
+                        <tr>
+                            <td class="text-start small text-muted">Var. acumulada</td>
+                            <?php for ($i = 1; $i <= 12; $i++):
+                                $act = $combustible[$i] ?? null;
+                                $ref = $comb_dic_ant ?: $comb_base;
+                                $acu = ($act !== null && $ref) ? ($act / $ref - 1) * 100 : null;
+                            ?>
+                            <td class="small <?= $i === $mes ? 'table-warning' : '' ?> <?= $acu === null ? 'text-muted' : ($acu > 0 ? 'text-danger' : ($acu < 0 ? 'text-success' : 'text-muted')) ?>">
+                                <?= $acu === null ? '—' : ($acu > 0 ? '+' : '') . number_format($acu, 1, ',', '.') . '%' ?>
+                            </td>
+                            <?php endfor; ?>
+                        </tr>
+                    </tbody>
+                </table>
+                </div>
+                <div class="text-muted small">
+                    <?php if ($comb_dic_ant): ?>
+                    Variación acumulada respecto de diciembre <?= $anio - 1 ?> ($<?= number_format($comb_dic_ant, 2, ',', '.') ?>/l).
+                    <?php else: ?>
+                    Variación acumulada respecto del primer mes cargado del año.
+                    <?php endif; ?>
+                    El valor es el mismo para todos los proveedores.
+                </div>
+            </form>
+        <?php endif; ?>
+        </div>
+    </div>
 
 </div>
 

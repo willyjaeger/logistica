@@ -26,6 +26,7 @@ SOURCE migracion_articulos_pallets.sql;
 SOURCE migracion_cuit_clientes.sql;
 SOURCE migracion_cc_viajes.sql;
 SOURCE migracion_comprobantes.sql;     -- remito_comprobantes + rol 'proveedor'
+SOURCE migracion_cc_combustible.sql;   -- valor del gasoil mes a mes (cuenta corriente)
 ```
 
 **Generar hash para nueva contraseña**:
